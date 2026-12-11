@@ -24,11 +24,12 @@ var (
 	scanConfigFile     string
 	scanFormat         string
 	scanJSON           bool
+	scanProto          string
 )
 
 var scanCmd = &cobra.Command{
 	Use:   "scan",
-	Short: "Discover TCP listening services",
+	Short: "Discover TCP and UDP listening services",
 	RunE: func(cmd *cobra.Command, args []string) error {
 		var cfg *policy.Config
 		var err error
@@ -71,20 +72,50 @@ var scanCmd = &cobra.Command{
 			if !ok {
 				textFormatter = output.NewTextFormatter()
 			}
-			return runScanWatch(cmd.Context(), cmd, analyzer, textFormatter, scanInterval, effectiveFail, effectiveIgnore)
+			return runScanWatchWithPolicy(cmd.Context(), cmd, analyzer, textFormatter, cfg, scanInterval, effectiveFail, effectiveIgnore)
 		}
 
-		return runScanOnce(cmd.Context(), cmd, analyzer, formatter, effectiveFail, effectiveIgnore)
+		return runScanOnceWithPolicy(cmd.Context(), cmd, analyzer, formatter, cfg, effectiveFail, effectiveIgnore)
 	},
 }
 
 func runScanOnce(ctx context.Context, cmd *cobra.Command, analyzer exposure.Analyzer, formatter output.Formatter, failOnWildcard bool, ignorePorts []int) error {
-	report, err := analyzer.ScanReport(ctx)
+	return runScanOnceWithPolicy(ctx, cmd, analyzer, formatter, nil, failOnWildcard, ignorePorts)
+}
+
+func runScanOnceWithPolicy(ctx context.Context, cmd *cobra.Command, analyzer exposure.Analyzer, formatter output.Formatter, cfg *policy.Config, failOnWildcard bool, ignorePorts []int) error {
+	var (
+		report *domain.ScanReport
+		err    error
+	)
+	if cfg != nil && len(cfg.Services) > 0 {
+		if pa, ok := analyzer.(exposure.PolicyAnalyzer); ok {
+			report, err = pa.ScanReportWithPolicy(ctx, cfg)
+		} else {
+			report, err = analyzer.ScanReport(ctx)
+		}
+	} else {
+		report, err = analyzer.ScanReport(ctx)
+	}
 	if err != nil {
 		return err
 	}
 
-	if err := formatter.RenderScan(cmd.OutOrStdout(), report.Summaries, report.Notices...); err != nil {
+	if scanProto != "" {
+		var filtered []domain.ExposureSummary
+		for _, s := range report.Summaries {
+			if strings.EqualFold(s.Protocol, scanProto) {
+				filtered = append(filtered, s)
+			}
+		}
+		report.Summaries = filtered
+	}
+
+	if rr, ok := formatter.(output.ReportRenderer); ok && len(report.IntentFindings) > 0 {
+		if err := rr.RenderScanReport(cmd.OutOrStdout(), report); err != nil {
+			return err
+		}
+	} else if err := formatter.RenderScan(cmd.OutOrStdout(), report.Summaries, report.Notices...); err != nil {
 		return err
 	}
 
@@ -149,25 +180,29 @@ func writeGitHubStepSummary(summaries []domain.ExposureSummary, violations []dom
 				}
 			}
 
-			sb.WriteString(fmt.Sprintf("| `%d` | %s | `%s` | %s | %s | %s |\n",
-				s.Port, s.Protocol, s.Address, target, s.Reachability, status))
+			fmt.Fprintf(&sb, "| `%d` | %s | `%s` | %s | %s | %s |\n",
+				s.Port, s.Protocol, s.Address, target, s.Reachability, status)
 		}
 	}
 
 	if len(violations) > 0 {
-		sb.WriteString(fmt.Sprintf("\n> [POLICY VIOLATION] %d wildcard exposure policy violation(s) detected. Run `lantern why <port>` or `lantern fix <port>` to remediate.\n", len(violations)))
+		fmt.Fprintf(&sb, "\n> [POLICY VIOLATION] %d wildcard exposure policy violation(s) detected. Run `lantern why <port>` or `lantern fix <port>` to remediate.\n", len(violations))
 	} else {
 		sb.WriteString("\n> [PASS] All active network listeners comply with security policy.\n")
 	}
 
 	f, err := os.OpenFile(summaryPath, os.O_APPEND|os.O_WRONLY|os.O_CREATE, 0644)
 	if err == nil {
-		defer f.Close()
-		f.WriteString(sb.String())
+		defer func() { _ = f.Close() }()
+		_, _ = f.WriteString(sb.String())
 	}
 }
 
 func runScanWatch(ctx context.Context, cmd *cobra.Command, analyzer exposure.Analyzer, formatter *output.TextFormatter, interval time.Duration, failOnWildcard bool, ignorePorts []int) error {
+	return runScanWatchWithPolicy(ctx, cmd, analyzer, formatter, nil, interval, failOnWildcard, ignorePorts)
+}
+
+func runScanWatchWithPolicy(ctx context.Context, cmd *cobra.Command, analyzer exposure.Analyzer, formatter *output.TextFormatter, cfg *policy.Config, interval time.Duration, failOnWildcard bool, ignorePorts []int) error {
 	if interval < 100*time.Millisecond {
 		interval = 100 * time.Millisecond
 	}
@@ -188,13 +223,29 @@ func runScanWatch(ctx context.Context, cmd *cobra.Command, analyzer exposure.Ana
 		fmt.Fprintf(out, "Lantern Watch Mode — Scanning every %s (Ctrl+C to quit)\n", interval)
 		fmt.Fprintf(out, "Last refresh: %s\n\n", nowStr)
 
-		report, err := analyzer.ScanReport(ctx)
+		var (
+			report *domain.ScanReport
+			err    error
+		)
+		if cfg != nil && len(cfg.Services) > 0 {
+			if pa, ok := analyzer.(exposure.PolicyAnalyzer); ok {
+				report, err = pa.ScanReportWithPolicy(ctx, cfg)
+			} else {
+				report, err = analyzer.ScanReport(ctx)
+			}
+		} else {
+			report, err = analyzer.ScanReport(ctx)
+		}
 		if err != nil {
 			fmt.Fprintf(cmd.ErrOrStderr(), "Scan error: %v\n", err)
 			return nil
 		}
 
-		if err := formatter.RenderScan(out, report.Summaries, report.Notices...); err != nil {
+		if len(report.IntentFindings) > 0 {
+			if err := formatter.RenderScanReport(out, report); err != nil {
+				return err
+			}
+		} else if err := formatter.RenderScan(out, report.Summaries, report.Notices...); err != nil {
 			return err
 		}
 
@@ -243,6 +294,7 @@ func init() {
 	scanCmd.Flags().StringVarP(&scanConfigFile, "config", "c", "", "Path to .lantern.yaml policy configuration file")
 	scanCmd.Flags().StringVarP(&scanFormat, "format", "f", "text", "Output format: text, json, sarif")
 	scanCmd.Flags().BoolVar(&scanJSON, "json", false, "Output results as JSON (alias for --format json)")
+	scanCmd.Flags().StringVar(&scanProto, "proto", "", "Filter listeners by protocol: tcp or udp (default all)")
 }
 
 func evaluateWildcardViolations(summaries []domain.ExposureSummary, ignorePorts []int) []domain.ExposureSummary {
